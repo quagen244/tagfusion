@@ -37,6 +37,19 @@ for (const a of [A, B, C]) {
     createPagedResults: (i: any) => ({ results: [], ...i }), createPartialSourceManga: (i: any) => i, createSourceManga: (i: any) => i, createMangaInfo: (i: any) => i, createHomeSection: (i: any) => i
 }
 
+/** Mélange la liste d'images des données de la page et, si demandé, coupe les données en morceaux comme Next.js */
+function scramble(html: string, split: boolean): string {
+    const out = html.replace(/(\\"images\\":\[)(\{.*?\})(\]\})/, (_, a: string, list: string, z: string) => {
+        const objs = list.split(/(?<=\}),(?=\{)/)
+        return a + objs.map((o, i) => ({ o, k: (i * 37) % objs.length })).sort((x, y) => x.k - y.k).map(x => x.o).join(',') + z
+    })
+    if (!split) return out
+    const cut = '"])</script><script type="text/javascript">self.__next_f.push([1,"'
+    let n = 0
+    // Une coupure au milieu du nom de fichier, toutes les 40 images
+    return out.replace(/(imageUri\\":\\"galleries\/[0-9a-f]+\/\w{2})/g, m => (++n % 40 === 0 ? m + cut : m))
+}
+
 async function main(): Promise<void> {
     const { TagFusion } = await import('../src/TagFusion/TagFusion')
     const { encodeMangaId, encodeChapterId, decodeChapterId } = await import('../src/TagFusion/Utils')
@@ -59,6 +72,25 @@ async function main(): Promise<void> {
         const reqs = requests.filter(u => u !== `${EAH}/`)
         assert.deepEqual(reqs, [`${EAH}/a/${a.id}`], `requêtes : ${reqs.join(', ')}`)
         console.log(`✓ ${label} : 1 chapitre, les ${pages.length} pages exactes dans l'ordre, une seule page lue (la fiche)`)
+    }
+
+    // Longue galerie (type /a/72152, 233 pages) : données non triées, formats mélangés, et données Next.js
+    // coupées en plusieurs morceaux, parfois au milieu d'un nom de fichier
+    const names: [string, (n: number) => string][] = [
+        ['image1…image233', n => `image${n}.${n % 9 === 0 ? 'png' : 'webp'}`],
+        ['noms sans numéro (champ « sort » du site)', n => `p${((n * 7919) % 100003).toString(36)}x.webp`]
+    ]
+    for (const [label, name] of names) for (const split of [false, true]) {
+        const L = album(72152, 'a4b5f5bad2ec4e2da57e41a36863fb14', 'Long Gallery', 233, name, ['vanilla'])
+        const html = scramble(galleryPage(L, [R1, R2]), split)
+        GET[`${EAH}/a/${L.id}`] = html
+        L.files.forEach((_, n) => { GET[`${EAH}/a/${L.id}/${n}`] = scramble(readerPage(L, n), split) })
+        const one: any = new TagFusion({ load })
+        await one.store.setSites([EAH])
+        const got: string[] = (await one.getChapterDetails(idOf(L), (await one.getChapters(idOf(L)))[0].id)).pages
+        const wrong = got.filter((u, i) => u !== fullUrl(L, i)).length
+        assert.ok(got.length === 233 && wrong === 0, `233 pages, ${label}, données ${split ? 'coupées' : 'entières'} : ${got.length} pages, ${wrong} mal placées`)
+        console.log(`✓ 233 pages, ${label}, données non triées${split ? ' et coupées' : ''} : toutes dans l'ordre`)
     }
 
     // Chapitres enregistrés par l'ancienne version (une « page de lecture » par chapitre) : la galerie entière

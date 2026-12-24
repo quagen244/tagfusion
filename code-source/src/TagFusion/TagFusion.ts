@@ -31,7 +31,7 @@ import {
 } from './Utils'
 
 export const TagFusionInfo: SourceInfo = {
-    version: '1.15.1',
+    version: '1.15.2',
     name: 'TagFusion',
     icon: 'icon.png',
     author: 'Toi',
@@ -1558,7 +1558,7 @@ export class TagFusion extends Source {
     override async getChapterDetails(mangaId: string, chapterId: string): Promise<ChapterDetails> {
         const { siteId } = decodeMangaId(mangaId)
         const base = await this.baseOf(siteId)
-        const cacheKey = `v5|${siteId}|${chapterId}`
+        const cacheKey = `v6|${siteId}|${chapterId}`
         // Paperback redemande souvent le même chapitre (préchargement, retour en arrière) :
         // on renvoie exactement la même liste pendant 30 minutes, pour un ordre et un nombre de pages stables
         const cached = await this.store.getCachedPages(cacheKey).catch(() => undefined)

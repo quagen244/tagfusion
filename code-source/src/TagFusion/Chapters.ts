@@ -1186,6 +1186,21 @@ const THUMB_DIR = /^(?:thumbs?|thumbnails?|small|previews?|mini|t)$/i
 /** Nom de miniature à côté des grandes images (« image1t.jpg », « 1t.jpg ») */
 const THUMB_FILE = /\d+t\.(?:jpe?g|png|webp|gif|avif)$/i
 
+/** Champ d'ordre (« "sort":300 ») de l'objet JSON qui contient cette position du texte */
+function sortFieldAt(text: string, at: number): number | undefined {
+    const start = text.lastIndexOf('{', at)
+    const end = text.indexOf('}', at)
+    if (start < 0 || end < 0 || end - start > 3000) return undefined
+    const m = /"(?:sort|order|sort_order|sortOrder|position|page_number|pageNumber)"\s*:\s*"?(\d+)"?/.exec(text.slice(start, end))
+    return m?.[1] ? Number(m[1]) : undefined
+}
+
+/** Range les pages selon ce champ, seulement s'il est donné pour toutes et toujours différent */
+function bySortField(pages: string[], ranks: (number | undefined)[]): string[] {
+    if (ranks.some(r => r === undefined) || new Set(ranks).size !== pages.length) return pages
+    return pages.map((p, i) => ({ p, r: ranks[i] as number })).sort((a, b) => a.r - b.r).map(x => x.p)
+}
+
 /**
  * Liste complète des pages écrite dans les données de la page (Next.js, JSON, scripts) :
  * toutes les images du dossier de la galerie, dans l'ordre où le site les donne (EAHentai :
@@ -1220,8 +1235,10 @@ export function pagesFromFolderData($: CheerioAPI, html: string, url: string): s
         .replace(/\\+"/g, '"').replace(/\\+\//g, '/')
     // Les données (scripts) d'abord : c'est là que la liste est complète et dans l'ordre du site ;
     // les images affichées dans la page (une fenêtre autour de la page courante) passent après
-    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1] as string).join('\n')
-    const texts = [unescape(scripts), unescape(html)]
+    // Next.js coupe ses données en morceaux, parfois au milieu d'un nom de fichier (longues galeries) : on les recolle
+    const whole = html.replace(/"\s*\]\s*\)\s*;?\s*<\/script>\s*<script\b[^>]*>\s*(?:self|window)\.__next_f\.push\(\[\s*1\s*,\s*"/g, '')
+    const scripts = [...whole.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1] as string).join('\n')
+    const texts = [unescape(scripts), unescape(whole)]
     // Nombres de pages annoncés (seulement sur une galerie : sur une page de lecture, « Page 6 » n'est pas un total)
     const totals = thumbs.length >= 2 ? plausibleTotals($, html, thumbs.length) : []
     let best: string[] = []
@@ -1236,6 +1253,7 @@ export function pagesFromFolderData($: CheerioAPI, html: string, url: string): s
         const re = new RegExp(`([A-Za-z0-9_.~:%/-]*?)${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^"'\\s<>?#/\\\\]+\\.(?:jpe?g|png|webp|gif|avif))(?=[?#"'\\s\\\\<]|$)`, 'gi')
         for (const text of texts) {
             const out: string[] = []
+            const ranks: (number | undefined)[] = []
             for (const m of text.matchAll(re)) {
                 const file = m[2] as string
                 if (THUMB_FILE.test(file)) continue
@@ -1248,9 +1266,9 @@ export function pagesFromFolderData($: CheerioAPI, html: string, url: string): s
                     const at = (dir + '/').lastIndexOf(key)
                     if (at >= 0) abs = (dir + '/').slice(0, at) + key + file
                 }
-                if (abs && !out.includes(abs)) out.push(abs)
+                if (abs && !out.includes(abs)) { out.push(abs); ranks.push(sortFieldAt(text, m.index ?? 0)) }
             }
-            if (out.length >= 2) { best = out; break }
+            if (out.length >= 2) { best = bySortField(out, ranks); break }
         }
         // Le dossier principal a donné sa liste : on ne regarde pas les autres (galeries suggérées)
         if (best.length >= 2) break
