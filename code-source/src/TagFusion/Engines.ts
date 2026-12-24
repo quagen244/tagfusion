@@ -1,6 +1,6 @@
 import { CheerioAPI, Cheerio, Element } from 'cheerio'
 import { EngineName, SiteTag } from './Store'
-import { sortNewestFirst, universalChapters, universalPages } from './Chapters'
+import { inPageOrder, PageImage, pageNumberOf, sortNewestFirst, universalChapters, universalPages } from './Chapters'
 import {
     absoluteUrl, cleanTagLabel, hostOf, looksLikeChapterUrl, looksLikeMangaUrl, looksLikeTagUrl, normalizeTagText,
     pagedUrl, parseChapterNumber, parseDate, pickImageSrc
@@ -425,12 +425,12 @@ export const MadaraEngine: Engine = {
     },
     chapterPageUrl: u => u.includes('?') ? u : u.replace(/\/?$/, '/') + '?style=list',
     parsePages: ($, html, url) => {
-        const pages: string[] = []
+        const pages: PageImage[] = []
         $('.reading-content img, .page-break img').each((_, el) => {
             const src = absoluteUrl(pickImageSrc(el.attribs), url)
-            if (src && !pages.includes(src)) pages.push(src)
+            if (src && !pages.some(x => x.src === src)) pages.push({ src, n: pageNumberOf(el) })
         })
-        return pages.length ? pages : universalPages($, html, url)
+        return pages.length ? inPageOrder(pages) : universalPages($, html, url)
     }
 }
 
@@ -524,12 +524,12 @@ export const ThemesiaEngine: Engine = {
                 if (imgs.length) return imgs
             } catch { /* on passe au plan B */ }
         }
-        const pages: string[] = []
+        const pages: PageImage[] = []
         $('#readerarea img').each((_, el) => {
             const src = absoluteUrl(pickImageSrc(el.attribs), url)
-            if (src && !pages.includes(src)) pages.push(src)
+            if (src && !pages.some(x => x.src === src)) pages.push({ src, n: pageNumberOf(el) })
         })
-        return pages.length ? pages : universalPages($, html, url)
+        return pages.length ? inPageOrder(pages) : universalPages($, html, url)
     }
 }
 

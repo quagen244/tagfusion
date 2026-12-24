@@ -69,13 +69,16 @@ function relatedTo(url: string, mangaUrl: string): boolean {
 
 export function parseChapterInfo(text: string, url: string): { num: number, volume: number, name: string } {
     const t = clean(text)
-    const vol = /(?:vol(?:ume)?|tome|t)\.?\s*(\d+)/i.exec(t)
-    const labelled = /(?:chapter|chapitre|chap|ch|capitulo|capítulo|cap|kapitel|bölüm|bolum|episode|épisode|episodio|ep|chương|chuong|#)\s*\.?\s*[-:#]?\s*(\d+(?:[.,]\d+)?)/i.exec(t) ?? /第\s*(\d+(?:\.\d+)?)\s*[话話章回]/.exec(t)
+    // Le mot doit être entier : « Part 2 » ou « Night 3 » ne sont pas des tomes, « Step 5 » n'est pas un « ep 5 »
+    const vol = /(?:^|[^a-zà-ÿ])(?:vol(?:ume)?|tome|t)\.?\s*(\d+)/i.exec(t)
+    const labelled = /(?:^|[^a-zà-ÿ])(?:chapter|chapitre|chap|ch|capitulo|capítulo|cap|kapitel|bölüm|bolum|episode|épisode|episodio|ep|chương|chuong|#)\s*\.?\s*[-:#]?\s*(\d+(?:[.,]\d+)?)/i.exec(t) ?? /第\s*(\d+(?:\.\d+)?)\s*[话話章回]/.exec(t)
     let num = labelled?.[1] ? Number(labelled[1].replace(',', '.')) : NaN
     if (isNaN(num) && /^\d+(?:[.,]\d+)?$/.test(t)) num = Number(t.replace(',', '.'))
     if (isNaN(num)) {
         const p = tryDecodeURI(pathOf(url)).replace(/[?#].*$/, '')
-        const fromUrl = /(?:chapter|chapitre|capitulo|kapitel|bolum|chuong|episode|ep|ch|chap|cap|c)[-_/.]?(\d+(?:[-_.]\d+)?)(?:[/?#.]|$)/i.exec(p) ?? /(\d+(?:[-.]\d+)?)\/?$/.exec(p)
+        // Les mots complets d'abord : dans « /vitamin-c-2/chapter-7 », le numéro est 7, pas 2
+        const fromUrl = /(?:chapter|chapitre|capitulo|kapitel|bolum|chuong|episode|chap)[-_/.]?(\d+(?:[-_.]\d+)?)(?:[/?#.]|$)/i.exec(p)
+            ?? /(?:^|[^a-z])(?:ep|ch|cap|c)[-_/.]?(\d+(?:[-_.]\d+)?)(?:[/?#.]|$)/i.exec(p) ?? /(\d+(?:[-.]\d+)?)\/?$/.exec(p)
         if (fromUrl?.[1]) num = Number(fromUrl[1].replace(/[-_]/, '.'))
     }
     if (isNaN(num)) {
@@ -345,6 +348,14 @@ function chaptersFromSelect($: CheerioAPI, pageUrl: string, base: string): Chapt
 
 // --- Assemblage -------------------------------------------------------------------------
 
+/**
+ * Range les chapitres du plus récent au plus ancien.
+ *  - numéros tous différents : vrai tri par numéro (corrige un raccourci « premier chapitre » placé en tête,
+ *    des pages de liste lues dans le désordre…) ;
+ *  - numéros répétés, mais tome connu partout : tri par tome puis numéro ;
+ *  - sinon (saisons qui recommencent à 1) : l'ordre du site, seulement retourné s'il est croissant.
+ * Un chapitre sans numéro reste à côté de son voisin.
+ */
 export function sortNewestFirst(chs: ChapterItem[]): ChapterItem[] {
     const known = chs.filter(c => c.num >= 0)
     if (known.length < 2) return chs
@@ -357,7 +368,22 @@ export function sortNewestFirst(chs: ChapterItem[]): ChapterItem[] {
         if (b > a) up++
         else if (b < a) down++
     }
-    return up > down ? [...chs].reverse() : chs
+    const list = up > down ? [...chs].reverse() : chs
+    // Le même numéro deux fois de suite (deux équipes de traduction) n'est pas une numérotation qui recommence
+    const runs = list.filter(c => c.num >= 0).filter((c, i, l) => i === 0 || c.num !== (l[i - 1] as ChapterItem).num)
+    const unique = new Set(runs.map(c => c.num)).size === runs.length
+    const byVolume = !unique && known.every(c => (c.volume ?? 0) > 0)
+    if (!unique && !byVolume) return list
+    // Chaque chapitre numéroté emporte les chapitres sans numéro qui le suivent
+    const head: ChapterItem[] = []
+    const blocks: ChapterItem[][] = []
+    for (const c of list) {
+        if (c.num >= 0) blocks.push([c])
+        else (blocks[blocks.length - 1] ?? head).push(c)
+    }
+    const first = (b: ChapterItem[]): ChapterItem => b[0] as ChapterItem
+    blocks.sort((a, b) => (byVolume ? (first(b).volume ?? 0) - (first(a).volume ?? 0) : 0) || first(b).num - first(a).num)
+    return [...head, ...blocks.flat()]
 }
 
 function dedupe(chs: ChapterItem[]): ChapterItem[] {
@@ -644,7 +670,8 @@ async function followListPagination(f: Fetcher, $: CheerioAPI, pageUrl: string, 
     if (pages.size === 0) return []
     const known = new Set(firstCands.map(c => c.url))
     const out: ChapterItem[] = []
-    for (const p of [...pages].slice(0, 20)) {
+    const pageNumber = (u: string): number => Number(/(?:[?&](?:page|p|pg)=|\/page\/)(\d+)/.exec(u)?.[1] ?? 0)
+    for (const p of [...pages].sort((a, b) => pageNumber(a) - pageNumber(b)).slice(0, 20)) {
         try {
             const $p = f.load(await f.get(p))
             const cands = pickChapterList(chapterCandidates($p, p, base, mangaUrl), mangaUrl).filter(c => !known.has(c.url))
@@ -759,24 +786,61 @@ function imagesFromBase64(html: string, pageUrl: string): string[] {
     return best
 }
 
+/** Image d'une page, avec le numéro que le site lui donne (attribut), s'il y en a un */
+export interface PageImage { src: string, n?: number }
+
+/** Numéro de page écrit sur l'image : data-page="3", data-index="2", id="image-2", id="page_3"… */
+export function pageNumberOf(el: Element): number | undefined {
+    for (const a of ['data-page', 'data-index', 'data-page-number', 'data-number', 'data-order']) {
+        const v = el.attribs[a]?.trim()
+        if (v && /^\d{1,4}$/.test(v)) return Number(v)
+    }
+    const id = /^(?:image|img|page|p)[-_]?(\d{1,4})$/i.exec(el.attribs['id']?.trim() ?? '')
+    return id?.[1] ? Number(id[1]) : undefined
+}
+
+/** Range les images par leur numéro de page, seulement s'il est donné partout et sans doublon ni trou */
+export function inPageOrder(images: PageImage[]): string[] {
+    const ns = images.map(x => x.n)
+    const sorted = ns.filter((n): n is number => n !== undefined).sort((a, b) => a - b)
+    const sure = sorted.length === images.length && sorted.every((n, i) => i === 0 || n === (sorted[i - 1] as number) + 1)
+    return (sure ? [...images].sort((a, b) => (a.n as number) - (b.n as number)) : images).map(x => x.src)
+}
+
 /** Trouve les images d'un chapitre, quelle que soit la façon dont le lecteur les présente */
 export function universalPages($: CheerioAPI, html: string, url: string): string[] {
     const NAV = 'header, nav, footer, aside, .menu, .navbar, .sidebar, .widget, .comments, #comments, .related'
     // Images (et éléments à image différée) regroupées par conteneur : le lecteur est le plus gros groupe
-    const groups = new Map<unknown, string[]>()
+    const groups = new Map<unknown, PageImage[]>()
+    // Un bloc par image (« <div class="page"><img></div> ») : on regroupe alors par bloc parent
+    const wide = new Map<unknown, PageImage[]>()
+    const put = (map: Map<unknown, PageImage[]>, key: unknown, img: PageImage): void => {
+        const list = map.get(key) ?? []
+        if (!list.some(x => x.src === img.src)) list.push(img)
+        map.set(key, list)
+    }
     $('img, [data-src], [data-original], [data-lazy-src], [data-url], [data-srcset]').each((_, el) => {
         if ($(el).closest(NAV).length) return
         if (el.name === 'img' && smallImage(el)) return
         const src = absoluteUrl(pickImageSrc(el.attribs), url)
         if (!src || NOT_PAGE.test(src)) return
         if (el.name !== 'img' && !IMG_EXT.test(src)) return
-        const container = $(el).closest('div, section, article, main, body').get(0)
-        const list = groups.get(container) ?? []
-        if (!list.includes(src)) list.push(src)
-        groups.set(container, list)
+        const container = $(el).closest('div, section, article, main, body')
+        const img = { src, n: pageNumberOf(el) }
+        put(groups, container.get(0), img)
+        const parent = container.parent().get(0)
+        if (parent) put(wide, parent, img)
     })
-    let best: string[] = []
-    for (const list of groups.values()) if (list.length > best.length) best = list
+    const biggest = (map: Map<unknown, PageImage[]>): PageImage[] => {
+        let top: PageImage[] = []
+        for (const list of map.values()) if (list.length > top.length) top = list
+        return top
+    }
+    let best = inPageOrder(biggest(groups))
+    if (best.length < 2) {
+        const siblings = inPageOrder(biggest(wide))
+        if (siblings.length >= 3) best = siblings
+    }
     for (const alt of [imagesFromScriptArrays(html, url), imagesFromNoscript($, url)]) if (alt.length > best.length) best = alt
     // Derniers recours, seulement si rien de clair n'a été trouvé
     if (best.length < 2) for (const alt of [imageCluster(html, url), imagesFromBase64(html, url)]) if (alt.length > best.length) best = alt
@@ -890,21 +954,39 @@ export function numberTemplate(exA: string, a: number, exB: string, b: number): 
 
 /**
  * Remet les pages dans l'ordre si, et seulement si, ce sont clairement les pages numérotées d'un
- * même dossier (même début et même fin d'adresse, numéros tous différents et consécutifs) mais dans
- * le désordre. Sinon la liste est gardée telle quelle : on ne devine jamais un ordre.
+ * même dossier : même adresse au numéro près (l'extension peut varier : 1.jpg, 2.webp), numéros
+ * tous différents et qui se suivent (quelques trous acceptés). Gère aussi les pages découpées en
+ * morceaux (1-1, 1-2, 2-1). Sinon la liste est gardée telle quelle : on ne devine jamais un ordre.
  */
 export function orderPages(pages: string[]): string[] {
-    if (pages.length < 3) return pages
-    const parsed = pages.map(p => /^(.*?)(\d+)(\D*)$/.exec(p.replace(/[?#].*$/, '')))
-    if (parsed.some(m => !m)) return pages
-    const pre = (parsed[0] as RegExpExecArray)[1]
-    const suf = (parsed[0] as RegExpExecArray)[3]
-    if (parsed.some(m => (m as RegExpExecArray)[1] !== pre || (m as RegExpExecArray)[3] !== suf)) return pages
-    const nums = parsed.map(m => Number((m as RegExpExecArray)[2]))
-    const sorted = [...nums].sort((a, b) => a - b)
-    const contiguous = new Set(nums).size === nums.length && sorted.every((v, i) => i === 0 || v === (sorted[i - 1] as number) + 1)
-    if (!contiguous || nums.every((v, i) => i === 0 || v > (nums[i - 1] as number))) return pages
-    return pages.map((p, i) => ({ p, n: nums[i] as number })).sort((a, b) => a.n - b.n).map(x => x.p)
+    if (pages.length < 2) return pages
+    const parsed = pages.map(p => {
+        const m = /^(https?:\/\/[^/]+)(\/.*)$/i.exec(p.replace(/[?#].*$/, '').replace(/\.(?:jpe?g|png|webp|gif|avif|bmp|jfif)$/i, ''))
+        if (!m) return null
+        const path = m[2] as string
+        // Serveurs d'images numérotés (i1.site, i2.site) : le même serveur pour nous
+        return { shape: (m[1] as string).replace(/\d+/g, '#') + path.replace(/\d+/g, '#'), nums: (path.match(/\d+/g) ?? []).map(Number) }
+    })
+    const ref = parsed[0]
+    if (!ref || parsed.some(x => !x || x.shape !== ref.shape)) return pages
+    const rows = parsed.map(x => (x as { nums: number[] }).nums)
+    const varying = ref.nums.map((_, i) => i).filter(i => rows.some(r => r[i] !== (rows[0] as number[])[i]))
+    const at = (r: number[], k: number): number => r[varying[k] as number] as number
+    if (varying.length === 1) {
+        const ns = rows.map(r => at(r, 0)).sort((a, b) => a - b)
+        if (new Set(ns).size !== ns.length) return pages
+        const span = (ns[ns.length - 1] as number) - (ns[0] as number) + 1
+        if (span > ns.length + Math.floor(ns.length / 4)) return pages
+    } else if (varying.length === 2) {
+        // Page puis morceau : les pages se suivent, et les morceaux de chacune se suivent depuis 0 ou 1
+        const parts = new Map<number, number[]>()
+        for (const r of rows) parts.set(at(r, 0), [...(parts.get(at(r, 0)) ?? []), at(r, 1)])
+        const follows = (l: number[]): boolean => l.sort((a, b) => a - b).every((v, i) => i === 0 || v === (l[i - 1] as number) + 1)
+        if (!follows([...parts.keys()]) || ![...parts.values()].every(l => follows(l) && (l[0] as number) <= 1)) return pages
+    } else return pages
+    return pages.map((p, i) => ({ p, r: rows[i] as number[] }))
+        .sort((a, b) => at(a.r, 0) - at(b.r, 0) || (varying.length > 1 ? at(a.r, 1) - at(b.r, 1) : 0))
+        .map(x => x.p)
 }
 
 /**
@@ -1045,10 +1127,16 @@ export async function universalPagesDeep(f: Fetcher, $: CheerioAPI, html: string
     if (pages.length >= 2) return pages
     const chapterPath = pathOf(url).replace(/[?#].*$/, '').replace(/\/(\d+)(\.html?)?\/?$/, '').replace(/\/$/, '')
     const urls: string[] = []
+    const here = url.replace(/#.*$/, '').replace(/\/$/, '')
+    /** Place de la page ouverte dans le menu (ce n'est pas toujours la première) */
+    let hereAt = 0
     // Menu des pages : <select><option value="…/2">2</option>…
     $('select option').each((_, opt) => {
         const u = absoluteUrl($(opt).attr('value'), url)
-        if (u && pathOf(u).startsWith(chapterPath) && u.replace(/#.*$/, '') !== url && !urls.includes(u)) urls.push(u.replace(/#.*$/, ''))
+        if (!u || !pathOf(u).startsWith(chapterPath)) return
+        const target = u.replace(/#.*$/, '')
+        if (target.replace(/\/$/, '') === here) hereAt = urls.length
+        else if (!urls.includes(target)) urls.push(target)
     })
     const out = [...pages]
     if (urls.length) {
@@ -1063,8 +1151,7 @@ export async function universalPagesDeep(f: Fetcher, $: CheerioAPI, html: string
             }
             return undefined
         })
-        for (const img of imgs) if (img && !out.includes(img)) out.push(img)
-        return out
+        return [...new Set([...imgs.slice(0, hereAt), ...pages, ...imgs.slice(hereAt)].filter((x): x is string => !!x))]
     }
     // Sinon : lien "suivant" de page en page (dans le même chapitre)
     let current$ = $

@@ -436,7 +436,10 @@ export function pagedUrl(url: string, page: number): string {
 
 /** Numéro de chapitre depuis un texte ou une URL. -1 si introuvable. */
 export function parseChapterNumber(text: string, url = ''): number {
-    const labelled = /(?:chapter|chapitre|chap|ch|capitulo|cap|episode|ep|#)\s*[.:\-#]?\s*(\d+(?:[.,]\d+)?)/i
+    // Le texte n'est qu'un numéro (« 12.5 ») : c'est lui (l'adresse « chapter-12-5 » donnerait 12)
+    if (/^\s*\d+(?:[.,]\d+)?\s*$/.test(text)) return Number(text.trim().replace(',', '.'))
+    // Mot entier seulement : « Step 5 - Chapter 12 » est le chapitre 12, pas « ep 5 »
+    const labelled = /(?:^|[^a-zà-ÿ])(?:chapter|chapitre|chap|ch|capitulo|cap|episode|ep|#)\s*[.:\-#]?\s*(\d+(?:[.,]\d+)?)/i
     for (const s of [text, tryDecodeURI(pathOf(url || '/')).replace(/[-_/]/g, ' ')]) {
         const m = labelled.exec(s)
         if (m?.[1]) return Number(m[1].replace(',', '.'))
